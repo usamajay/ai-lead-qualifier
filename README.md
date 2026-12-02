@@ -2,6 +2,10 @@
 
 **Every inbound lead in HubSpot, qualified by AI, alerted in Slack and answered in under 10 seconds.**
 
+[![Watch the 55-second explainer](media/preview.jpg)](media/ai-lead-qualifier-demo.mp4)
+
+▶️ [Watch the 55-second explainer](media/ai-lead-qualifier-demo.mp4)
+
 The typical B2B team takes hours, often days, to reply to a new enquiry, and most of those leads go cold. This n8n workflow fixes that:
 
 1. **Captures** leads from a web form (webhook), and optionally a Gmail inbox
@@ -44,6 +48,7 @@ Gmail ────┘                                      └─ spam: stop    
 | `scripts/send_test_leads.ps1` | Windows: fires hot, cold and spam test leads |
 | `scripts/send_test_leads.sh` | macOS/Linux: the same tests |
 | `docs/demo-recording-script.md` | Shot list for a 2-minute demo video |
+| `media/` | Animated explainer video and preview image |
 
 ## Stack
 
