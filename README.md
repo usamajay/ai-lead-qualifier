@@ -2,9 +2,9 @@
 
 **Every inbound lead in HubSpot, qualified by AI, alerted in Slack and answered in under 10 seconds.**
 
-[![Watch the 55-second explainer](media/preview.jpg)](media/ai-lead-qualifier-demo.mp4)
+[![Watch the 72-second explainer (with voiceover)](media/preview.jpg)](media/ai-lead-qualifier-demo.mp4)
 
-▶️ [Watch the 55-second explainer](media/ai-lead-qualifier-demo.mp4)
+▶️ [Watch the 72-second explainer (with voiceover)](media/ai-lead-qualifier-demo.mp4)
 
 The typical B2B team takes hours, often days, to reply to a new enquiry, and most of those leads go cold. This n8n workflow fixes that:
 
