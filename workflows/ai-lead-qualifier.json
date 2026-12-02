@@ -1,0 +1,529 @@
+{
+  "name": "AI Lead Qualifier for HubSpot",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## AI Lead Qualifier for HubSpot\nEvery inbound lead (web form or email) is read by AI, scored, de-duplicated into HubSpot, assigned to a rep, alerted in Slack and answered with a personal reply in under a minute.\n\n**Credentials:** HubSpot service key (HubSpot App Token) on the 4 HubSpot nodes, Google Gemini on AI Qualify, SMTP on the auto-reply. Edit **Parse & Route** (owners, threshold) and **Config** (portal, Slack).",
+        "height": 240,
+        "width": 520
+      },
+      "id": "3b9857da-59d4-4d5f-9e27-88e5920964e2",
+      "name": "Note 913f8c",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -80,
+        -360
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-intake",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "1535b539-e3d7-4fe8-ae65-24376a17ba6d",
+      "name": "Web Form Lead",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "f8bcca66-4b65-42a5-89df-238c88981ec4"
+    },
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "simple": true,
+        "filters": {
+          "q": "label:leads is:unread"
+        },
+        "options": {}
+      },
+      "id": "a33098b6-b48a-48be-9e92-c3342735ab83",
+      "name": "Email Lead (Gmail)",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "disabled": true,
+      "notes": "Optional second channel. Enable after connecting Gmail. Watches unread emails with the 'leads' label."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turns a web-form webhook OR a Gmail email into one standard lead shape.\nconst j = $json;\nconst receivedAt = new Date().toISOString();\n\nlet lead;\nif (j.body && typeof j.body === 'object') {\n  // ---- Web form (Webhook) ----\n  const b = j.body;\n  lead = {\n    source_channel: 'web_form',\n    email: (b.email || '').trim().toLowerCase(),\n    raw_name: b.name || [b.first_name, b.last_name].filter(Boolean).join(' '),\n    raw_company: b.company || '',\n    raw_phone: b.phone || '',\n    message: b.message || b.comments || '',\n  };\n} else {\n  // ---- Email (Gmail Trigger) ----\n  const fromRaw = j.From || j.from?.text || j.from?.value?.[0]?.address || j.headers?.from || '';\n  const match = String(fromRaw).match(/<([^>]+)>/);\n  const email = (match ? match[1] : String(fromRaw)).trim().toLowerCase();\n  const name = String(fromRaw).replace(/<[^>]+>/, '').replace(/\"/g, '').trim();\n  lead = {\n    source_channel: 'email',\n    email,\n    raw_name: name,\n    raw_company: '',\n    raw_phone: '',\n    message: [j.Subject || j.subject || '', j.text || j.textPlain || j.snippet || ''].join('\\n\\n').trim(),\n  };\n}\n\nif (!lead.email || !lead.email.includes('@')) {\n  throw new Error('Lead has no valid email address: ' + JSON.stringify(lead));\n}\n\nreturn { json: { ...lead, received_at: receivedAt } };\n",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "4e95d3db-46a5-45c8-a9e8-ef08a50a57ef",
+      "name": "Normalize Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===================== CONFIG \u2014 EDIT THESE =====================\nconst CONFIG = {\n  OWNER_IDS: ['REPLACE_WITH_OWNER_ID_1'], // HubSpot owner IDs to round-robin qualified leads between\n  SCORE_THRESHOLD: 60,              // score >= this = qualified (creates a deal)\n  DEAL_PIPELINE: 'default',\n  DEAL_STAGE: 'qualifiedtobuy',     // internal stage ID in the deal pipeline\n};\n// ===============================================================\n\nconst lead = $('Normalize Lead').item.json;\n\n// Read Gemini output (text part containing JSON), tolerating ```json fences.\nlet ai;\ntry {\n  if ($json.content && Array.isArray($json.content.parts)) {\n    let text = $json.content.parts.map((p) => p.text || '').join('').trim();\n    text = text.replace(/^```(?:json)?\\s*/i, '').replace(/```\\s*$/, '').trim();\n    ai = JSON.parse(text);\n  } else if ($json.score !== undefined) {\n    ai = $json;\n  } else {\n    throw new Error('unexpected shape');\n  }\n} catch (e) {\n  throw new Error('AI did not return valid JSON: ' + JSON.stringify($json).slice(0, 500));\n}\n\nconst score = Math.max(0, Math.min(100, Number(ai.score) || 0));\nconst isSpam = ai.is_spam === true || ai.is_spam === 'true';\nconst qualified = !isSpam && score >= CONFIG.SCORE_THRESHOLD;\n\n// Round-robin owner assignment (persists between production executions).\nconst store = $getWorkflowStaticData('global');\nconst owners = CONFIG.OWNER_IDS.filter((id) => id && !String(id).startsWith('REPLACE'));\nlet ownerId = '';\nif (qualified && owners.length) {\n  const i = (store.rrIndex || 0) % owners.length;\n  ownerId = owners[i];\n  store.rrIndex = i + 1;\n}\n\nconst nameParts = String(ai.first_name || lead.raw_name || '').trim().split(/\\s+/);\nconst firstName = ai.first_name || nameParts[0] || '';\nconst lastName = ai.last_name || nameParts.slice(1).join(' ') || '';\nconst urgency = ['high', 'medium', 'low'].includes(ai.urgency) ? ai.urgency : 'low';\n\nreturn {\n  json: {\n    ...lead,\n    first_name: firstName,\n    last_name: lastName,\n    company: ai.company || lead.raw_company || '',\n    job_title: ai.job_title || '',\n    phone: ai.phone || lead.raw_phone || '',\n    need_summary: ai.need_summary || '',\n    budget: ai.budget || '',\n    timeline: ai.timeline || '',\n    urgency,\n    score,\n    reasons: ai.reasons || '',\n    is_spam: isSpam,\n    qualified,\n    owner_id: ownerId,\n    suggested_reply: ai.suggested_reply || '',\n    deal_pipeline: CONFIG.DEAL_PIPELINE,\n    deal_stage: CONFIG.DEAL_STAGE,\n  },\n};\n",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "a82ec9f5-9721-432a-b02f-da827862fe8e",
+      "name": "Parse & Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ===================== CONFIG \u2014 EDIT THESE =====================\n// Your HubSpot portal (account) ID \u2014 top-right account menu in HubSpot.\n// Your Slack Incoming Webhook URL \u2014 https://api.slack.com/messaging/webhooks\nreturn {\n  json: {\n    portal_id: 'REPLACE_WITH_PORTAL_ID',\n    hubspot_ui_domain: 'app.hubspot.com',   // e.g. app-eu1.hubspot.com / app-na2.hubspot.com\n    slack_webhook_url: 'https://hooks.slack.com/services/REPLACE/ME/PLEASE',\n  },\n};\n// ===============================================================\n",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "8abf5bc5-b5b1-4d3b-859c-2dd4c7bd05fd",
+      "name": "Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        940,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "d198738b-426e-4bd4-97c7-6231f0996d49",
+              "leftValue": "={{ $('Parse & Route').item.json.is_spam }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "false",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "c9e252ed-ad07-4483-9547-da8de33e3538",
+      "name": "Not Spam?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1160,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ inputs: [{ idProperty: 'email', id: $('Parse & Route').item.json.email, properties: Object.fromEntries(Object.entries({\n  email: $('Parse & Route').item.json.email,\n  firstname: $('Parse & Route').item.json.first_name,\n  lastname: $('Parse & Route').item.json.last_name,\n  company: $('Parse & Route').item.json.company,\n  jobtitle: $('Parse & Route').item.json.job_title,\n  phone: $('Parse & Route').item.json.phone,\n  hs_lead_status: $('Parse & Route').item.json.qualified ? 'OPEN' : 'NEW',\n  hubspot_owner_id: $('Parse & Route').item.json.owner_id,\n  ai_lead_score: String($('Parse & Route').item.json.score),\n  ai_lead_summary: $('Parse & Route').item.json.need_summary + ' | ' + $('Parse & Route').item.json.reasons,\n  ai_urgency: $('Parse & Route').item.json.urgency,\n  ai_budget: $('Parse & Route').item.json.budget,\n  ai_timeline: $('Parse & Route').item.json.timeline,\n  lead_source_channel: $('Parse & Route').item.json.source_channel,\n  lead_received_at: $('Parse & Route').item.json.received_at\n}).filter(([k, v]) => v !== '' && v !== null && v !== undefined)) }] }) }}",
+        "options": {},
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken"
+      },
+      "id": "0b3fae7a-c341-4961-9d99-89677ed16a21",
+      "name": "Upsert Contact (dedupe by email)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "912c68a1-7270-4386-8109-654a7d30b3bb",
+              "leftValue": "={{ $('Parse & Route').item.json.qualified }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            },
+            {
+              "id": "30e904df-2c10-4e4d-afe1-f6509e0b64b0",
+              "leftValue": "={{ (($json.associations && $json.associations.deals && $json.associations.deals.results) || []).length }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "17135b6b-d947-4450-a55f-0296ab93ed14",
+      "name": "Qualified?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  properties: Object.fromEntries(Object.entries({\n    dealname: ($('Parse & Route').item.json.company || ($('Parse & Route').item.json.first_name + ' ' + $('Parse & Route').item.json.last_name)) + ' - Inbound',\n    pipeline: $('Parse & Route').item.json.deal_pipeline,\n    dealstage: $('Parse & Route').item.json.deal_stage,\n    hubspot_owner_id: $('Parse & Route').item.json.owner_id,\n    description: $('Parse & Route').item.json.need_summary\n  }).filter(([k, v]) => v)),\n  associations: [{ to: { id: $('Upsert Contact (dedupe by email)').item.json.results[0].id },\n    types: [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 3 }] }]\n}) }}",
+        "options": {},
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken"
+      },
+      "id": "7a1d0812-7b9d-446a-b18c-d822c685ee89",
+      "name": "Create Deal + Associate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2040,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').item.json.slack_webhook_url }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ text:\n  ':fire: *New qualified lead* (score ' + $('Parse & Route').item.json.score + '/100, urgency ' + $('Parse & Route').item.json.urgency + ')\\n' +\n  '*' + $('Parse & Route').item.json.first_name + ' ' + $('Parse & Route').item.json.last_name + '* - ' + ($('Parse & Route').item.json.job_title || 'n/a') + ' at ' + ($('Parse & Route').item.json.company || 'n/a') + '\\n' +\n  'Need: ' + $('Parse & Route').item.json.need_summary + '\\n' +\n  'Budget: ' + ($('Parse & Route').item.json.budget || 'not stated') + ' | Timeline: ' + ($('Parse & Route').item.json.timeline || 'not stated') + '\\n' +\n  'Why: ' + $('Parse & Route').item.json.reasons + '\\n' +\n  '<https://' + $('Config').item.json.hubspot_ui_domain + '/contacts/' + $('Config').item.json.portal_id + '/record/0-3/' + $json.id + '|Open deal in HubSpot>'\n}) }}",
+        "options": {}
+      },
+      "id": "f1e54f9f-82e5-427c-a67f-e16e16c3c879",
+      "name": "Slack Alert to Rep",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2280,
+        -200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $('Upsert Contact (dedupe by email)').item.json.results[0].id }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: {\n  speed_to_lead_seconds: String(Math.round((Date.now() - new Date($('Parse & Route').item.json.received_at).getTime()) / 1000))\n} }) }}",
+        "options": {},
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken"
+      },
+      "id": "00fd84dd-0fdd-4e9a-ad4d-bee85dba873d",
+      "name": "Log Speed-to-Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1880,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "00037884-f3d1-417c-b61f-99b960966242",
+      "name": "Spam - Stop",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1400,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Qualified path\nCreates a deal in the chosen pipeline/stage, associates it to the contact and pings the assigned rep in Slack with the AI summary.",
+        "height": 140,
+        "width": 440,
+        "color": 4
+      },
+      "id": "1d663d28-b3a5-4927-9ed9-496e567642e9",
+      "name": "Note 9141c1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1840,
+        -380
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### Every real lead\nGets a personal AI-written reply within a minute. Response time is written back to HubSpot (speed_to_lead_seconds) for reporting.",
+        "height": 140,
+        "width": 440,
+        "color": 6
+      },
+      "id": "8d8d820e-f6f4-41ee-aed7-e897e91b7417",
+      "name": "Note 85fee4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1600,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "text",
+        "operation": "message",
+        "modelId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "models/gemini-3.5-flash-lite"
+        },
+        "messages": {
+          "values": [
+            {
+              "role": "user",
+              "content": "={{ 'Channel: ' + $json.source_channel + '\\nName: ' + $json.raw_name + '\\nEmail: ' + $json.email + '\\nCompany: ' + $json.raw_company + '\\nPhone: ' + $json.raw_phone + '\\n\\nMessage:\\n' + $json.message }}"
+            }
+          ]
+        },
+        "simplify": true,
+        "jsonOutput": true,
+        "builtInTools": {},
+        "options": {
+          "systemMessage": "You are a lead qualification assistant for a B2B services company. Read the inbound lead and return ONLY a JSON object with these keys: first_name, last_name, company, job_title, phone (strings, empty if unknown), need_summary (one sentence), budget (string, empty if not mentioned), timeline (string, empty if not mentioned), urgency (\"high\", \"medium\" or \"low\"), score (integer 0-100: how likely this is a real, buying-ready prospect; weigh clear need, budget, timeline, decision-maker title and business email), reasons (one short sentence explaining the score), is_spam (true for spam, sales pitches TO us, job seekers or gibberish), suggested_reply (a warm, specific 2-3 sentence first reply to the lead that references what they asked for and proposes a short call; plain text, no placeholders, no signature). Never invent facts that are not in the message.",
+          "temperature": 0.2,
+          "maxOutputTokens": 2048
+        }
+      },
+      "id": "9bd9c2af-62d3-47a2-91d7-c1165b5dd88f",
+      "name": "AI Qualify (Gemini)",
+      "type": "@n8n/n8n-nodes-langchain.googleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        560,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "send",
+        "fromEmail": "Your Name <you@gmail.com>",
+        "toEmail": "={{ $('Parse & Route').item.json.email }}",
+        "subject": "=Re: your enquiry{{ $('Parse & Route').item.json.company ? ' - ' + $('Parse & Route').item.json.company : '' }}",
+        "emailFormat": "text",
+        "text": "={{ 'Hi ' + ($('Parse & Route').item.json.first_name || 'there') + ',\\n\\n' + $('Parse & Route').item.json.suggested_reply + '\\n\\nBest regards,\\nThe Team' }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "54013157-e525-4b4f-bc60-e723b8770bf4",
+      "name": "Send AI Auto-Reply (SMTP)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1640,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $('Upsert Contact (dedupe by email)').item.json.results[0].id }}?associations=deals",
+        "options": {},
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken"
+      },
+      "id": "4009e1c3-39df-4980-b890-9496c8b9237f",
+      "name": "Check Existing Deals",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1580,
+        -100
+      ]
+    }
+  ],
+  "connections": {
+    "Web Form Lead": {
+      "main": [
+        [
+          {
+            "node": "Normalize Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email Lead (Gmail)": {
+      "main": [
+        [
+          {
+            "node": "Normalize Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Lead": {
+      "main": [
+        [
+          {
+            "node": "AI Qualify (Gemini)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Qualify (Gemini)": {
+      "main": [
+        [
+          {
+            "node": "Parse & Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Route": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Not Spam?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Not Spam?": {
+      "main": [
+        [
+          {
+            "node": "Upsert Contact (dedupe by email)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Spam - Stop",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Contact (dedupe by email)": {
+      "main": [
+        [
+          {
+            "node": "Check Existing Deals",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send AI Auto-Reply (SMTP)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Existing Deals": {
+      "main": [
+        [
+          {
+            "node": "Qualified?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Qualified?": {
+      "main": [
+        [
+          {
+            "node": "Create Deal + Associate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create Deal + Associate": {
+      "main": [
+        [
+          {
+            "node": "Slack Alert to Rep",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send AI Auto-Reply (SMTP)": {
+      "main": [
+        [
+          {
+            "node": "Log Speed-to-Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
